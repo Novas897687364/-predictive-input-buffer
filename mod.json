@@ -6,7 +6,7 @@
 		"mac": "2.2091",
 		"ios": "2.2091"
 	},
-	"version": "v3.2.2",
+	"version": "v3.2.3",
 	"id": "basu.input-buffer",
 	"name": "Click Before Frames",
 	"developer": "BASU",
@@ -428,6 +428,12 @@
 				"Big",
 				"Small"
 			]
+		},
+		"show-watermark": {
+			"type": "bool",
+			"name": "Show Watermark",
+			"description": "The 'CBF | Buffer' text in the corner during normal runs. Turn it off if it covers another mod's indicator.",
+			"default": true
 		},
 		"global-brain": {
 			"type": "bool",

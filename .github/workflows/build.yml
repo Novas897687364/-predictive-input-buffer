@@ -2,7 +2,7 @@ name: Build Mod
 on:
   workflow_dispatch:
   push:
-    branches: [main, port-2.2091]
+    branches: [main, port-2.2091, noah-personal]
 jobs:
   build:
     strategy:
