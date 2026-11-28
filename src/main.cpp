@@ -4993,8 +4993,34 @@ namespace {
         return true;
     }
 
-    void cycleStage(int dir = 1) {
-        buf.stage = (buf.stage + dir + STAGE_COUNT) % STAGE_COUNT;
+    void cycleStage(int dir = 1);
+    void setStage(int stage);
+
+    // personal build: toggle key, Off <-> the stage you were on
+    void toggleBuffer() {
+        constexpr int OFF = STAGE_COUNT - 1;
+        bool turningOn = buf.stage == OFF;
+        if (turningOn) {
+            int back = static_cast<int>(Mod::get()->getSavedValue<int64_t>("stage-before-off", OFF - 1));
+            if (back < 0 || back >= OFF) {
+                back = OFF - 1;
+            }
+            setStage(back);
+        }
+        else {
+            Mod::get()->setSavedValue<int64_t>("stage-before-off", buf.stage);
+            setStage(OFF);
+        }
+        Notification::create(turningOn ? fmt::format("CBF on ({})", stageText()) : std::string("CBF off"),
+            turningOn ? NotificationIcon::Success : NotificationIcon::Info, 1.f)->show();
+    }
+
+    void cycleStage(int dir) {
+        setStage((buf.stage + dir + STAGE_COUNT) % STAGE_COUNT);
+    }
+
+    void setStage(int stage) {
+        buf.stage = stage;
         resetPending();
         // A delayed input that was waiting is dropped; the game gets what you're really
         // holding now (otherwise, with the buffer switched off, it never would).
@@ -12922,7 +12948,7 @@ class $modify(BufPlayLayer, PlayLayer) {
             auto binds = mod->getSettingValue<std::vector<Keybind>>(key);
             return binds.empty() ? std::string("-") : binds.front().toString();
         };
-        auto hintText = fmt::format("{} stage  {} menu  {} copy log  {} console  {} path  {} forget", keyName("bind-stage"),
+        auto hintText = fmt::format("{} on/off  {} stage  {} menu  {} copy log  {} console  {} path  {} forget", keyName("bind-toggle"), keyName("bind-stage"),
             keyName("bind-menu"), keyName("bind-export"), keyName("bind-console"), keyName("bind-path"), keyName("bind-forget"));
         auto* hint = CCLabelBMFont::create(hintText.c_str(), "chatFont.fnt");
         hint->setScale(0.45f);
@@ -13492,6 +13518,9 @@ namespace {
                 }
                 say("path view {}", buf.showPath ? "on" : "off");
                 break;
+            case 6:
+                toggleBuffer();
+                break;
             case 5:
                 memory.clear();
                 pending.active = false;
@@ -13503,8 +13532,8 @@ namespace {
     }
 
     void setupKeybinds() {
-        char const* binds[] = { "bind-stage", "bind-menu", "bind-export", "bind-console", "bind-path", "bind-forget" };
-        for (int i = 0; i < 6; ++i) {
+        char const* binds[] = { "bind-stage", "bind-menu", "bind-export", "bind-console", "bind-path", "bind-forget", "bind-toggle" };
+        for (int i = 0; i < 7; ++i) {
             listenForKeybindSettingPresses(binds[i], [i](Keybind const&, bool down, bool repeat, double) {
                 if (down && !repeat) {
                     keyAction(i);

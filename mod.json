@@ -466,6 +466,15 @@
 				"Dark"
 			]
 		},
+		"bind-toggle": {
+			"type": "keybind",
+			"name": "Key: mod on / off",
+			"description": "Turns the buffer off, and back on to the stage you were on. Works inside a level.",
+			"category": "gameplay",
+			"default": [
+				"Five"
+			]
+		},
 		"bind-stage": {
 			"type": "keybind",
 			"name": "Key: change stage",
