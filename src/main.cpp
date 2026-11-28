@@ -53,8 +53,9 @@
 #include <cstring>
 #include <optional>
 #include <functional>
-#include <fstream>
-#include <sstream>
+#include <cstdlib>
+#include <string_view>
+#include <type_traits>
 #include <thread>
 #include <atomic>
 #include <random>
@@ -63,6 +64,86 @@
 #include <vector>
 
 using namespace geode::prelude;
+
+namespace {
+    // 2.2091 port: no C++ iostreams anywhere. On 32-bit Android, GD 2.2091 exports its own
+    // copy of libc++, and a stream built by this mod but torn down by GD's copy crashed
+    // PlayLayer::init (SIGSEGV in ios_base::~ios_base). Plain C stdio + a small tokenizer
+    // behave the same on every platform.
+    std::string cbfReadFile(std::filesystem::path const& path) {
+        std::string out;
+#ifdef GEODE_IS_WINDOWS
+        FILE* f = _wfopen(path.c_str(), L"rb");
+#else
+        FILE* f = std::fopen(path.c_str(), "rb");
+#endif
+        if (!f) {
+            return out;
+        }
+        char buf[16384];
+        size_t n;
+        while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) {
+            out.append(buf, n);
+        }
+        std::fclose(f);
+        return out;
+    }
+
+    bool cbfWriteFile(std::filesystem::path const& path, std::string_view data, bool append = false) {
+#ifdef GEODE_IS_WINDOWS
+        FILE* f = _wfopen(path.c_str(), append ? L"ab" : L"wb");
+#else
+        FILE* f = std::fopen(path.c_str(), append ? "ab" : "wb");
+#endif
+        if (!f) {
+            return false;
+        }
+        bool ok = std::fwrite(data.data(), 1, data.size(), f) == data.size();
+        std::fclose(f);
+        return ok;
+    }
+
+    // Whitespace-separated reader with the same rules the old `stream >> a >> b` code relied on
+    struct CbfTok {
+        std::string_view s;
+        size_t i = 0;
+        explicit CbfTok(std::string_view str) : s(str) {}
+        static bool ws(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'; }
+        bool word(std::string_view& w) {
+            while (i < s.size() && ws(s[i])) ++i;
+            if (i >= s.size()) return false;
+            size_t start = i;
+            while (i < s.size() && !ws(s[i])) ++i;
+            w = s.substr(start, i - start);
+            return true;
+        }
+        bool one(std::string& v) {
+            std::string_view w;
+            if (!word(w)) return false;
+            v.assign(w);
+            return true;
+        }
+        template <class T>
+        bool one(T& v) {
+            std::string_view w;
+            if (!word(w)) return false;
+            std::string tmp(w);
+            char* end = nullptr;
+            if constexpr (std::is_floating_point_v<T>) {
+                v = static_cast<T>(std::strtod(tmp.c_str(), &end));
+            }
+            else if constexpr (std::is_signed_v<T>) {
+                v = static_cast<T>(std::strtoll(tmp.c_str(), &end, 10));
+            }
+            else {
+                v = static_cast<T>(std::strtoull(tmp.c_str(), &end, 10));
+            }
+            return end && end != tmp.c_str() && *end == '\0';
+        }
+        template <class... T>
+        bool next(T&... v) { return (one(v) && ...); }
+    };
+}
 
 namespace {
     constexpr int HOOK_PRIORITY = -1000000;
@@ -936,7 +1017,7 @@ namespace {
         bool copied = geode::utils::clipboard::write(text);
         std::error_code ec;
         std::filesystem::create_directories(mod->getSaveDir().toStdPath().unwrapOrDefault(), ec);
-        std::ofstream(mod->getSaveDir().toStdPath().unwrapOrDefault() / "console-export.txt", std::ios::trunc) << text;
+        cbfWriteFile(mod->getSaveDir().toStdPath().unwrapOrDefault() / "console-export.txt", text);
         say("console {} ({} lines) + saved to console-export.txt", copied ? "copied to clipboard" : "NOT copied", exportLines.size());
     }
 
@@ -2388,10 +2469,11 @@ namespace {
         }
         std::error_code ec;
         std::filesystem::create_directories(memoryFile().parent_path(), ec);
-        std::ofstream out(memoryFile(), std::ios::trunc);
+        std::string out;
         for (auto const& [slice, spot] : memory) {
-            out << slice << ' ' << spot.ok << ' ' << spot.bad << ' ' << spot.deaths << ' ' << spot.delaySum << ' ' << spot.last << '\n';
+            out += fmt::format("{} {} {} {} {} {}\n", slice, spot.ok, spot.bad, spot.deaths, spot.delaySum, spot.last);
         }
+        cbfWriteFile(memoryFile(), out);
         memoryDirty = false;
     }
 
@@ -2417,17 +2499,22 @@ namespace {
             }
             memoryKey = "local_" + name;
         }
-        std::ifstream in(memoryFile());
+        auto memoryText = cbfReadFile(memoryFile());
         // v2.79: lines may have a 6th number (last working delay); older files have 5
-        std::string line;
-        while (std::getline(in, line)) {
-            std::istringstream fields(line);
+        std::string_view rest = memoryText;
+        while (!rest.empty()) {
+            size_t nl = rest.find('\n');
+            std::string_view line = rest.substr(0, nl);
+            rest = nl == std::string_view::npos ? std::string_view() : rest.substr(nl + 1);
+            CbfTok fields(line);
             int slice;
             Spot spot;
-            if (!(fields >> slice >> spot.ok >> spot.bad >> spot.deaths >> spot.delaySum)) {
+            if (!fields.next(slice, spot.ok, spot.bad, spot.deaths, spot.delaySum)) {
                 continue;
             }
-            fields >> spot.last;
+            if (!fields.next(spot.last)) {
+                spot.last = 0;
+            }
             memory[slice] = spot;
         }
         // v2.75: memory fades. Opened again more than 12 hours later, everything learned counts
@@ -4097,31 +4184,33 @@ namespace {
     }
 
     size_t benchSavedTicks() {
-        std::ifstream in(benchFile());
+        auto benchText = cbfReadFile(benchFile());
+        CbfTok in(benchText);
         float x, y, dt;
         size_t ticks = 0;
-        if (in >> x >> y >> dt >> ticks) {
+        if (in.next(x, y, dt, ticks)) {
             return ticks;
         }
         return 0;
     }
 
     bool benchLoad(BenchRun& r) {
-        std::ifstream in(benchFile());
+        auto benchText = cbfReadFile(benchFile());
+        CbfTok in(benchText);
         size_t ticks = 0, inputs = 0;
-        if (!(in >> r.startX >> r.startY >> r.dt >> ticks >> inputs)) {
+        if (!in.next(r.startX, r.startY, r.dt, ticks, inputs)) {
             return false;
         }
         for (size_t i = 0; i < inputs; ++i) {
             int t, d;
-            if (!(in >> t >> d)) {
+            if (!in.next(t, d)) {
                 return false;
             }
             r.inputs.push_back({ t, d != 0 });
         }
         for (size_t i = 0; i < ticks; ++i) {
             float x, y;
-            if (!(in >> x >> y)) {
+            if (!in.next(x, y)) {
                 return false;
             }
             r.track.push_back({ x, y });
@@ -4182,15 +4271,15 @@ namespace {
         benchBestDirty = false;
         std::error_code ec;
         std::filesystem::create_directories(benchFile().parent_path(), ec);
-        std::ofstream out(benchFile(), std::ios::trunc);
-        out << benchBest.startX << ' ' << benchBest.startY << ' ' << benchBest.dt << ' ' << benchBest.track.size() << ' '
-            << benchBest.inputs.size() << '\n';
+        std::string out = fmt::format("{} {} {} {} {}\n", benchBest.startX, benchBest.startY, benchBest.dt,
+            benchBest.track.size(), benchBest.inputs.size());
         for (auto const& [t, d] : benchBest.inputs) {
-            out << t << ' ' << (d ? 1 : 0) << '\n';
+            out += fmt::format("{} {}\n", t, d ? 1 : 0);
         }
         for (auto const& p : benchBest.track) {
-            out << p.x << ' ' << p.y << '\n';
+            out += fmt::format("{} {}\n", p.x, p.y);
         }
+        cbfWriteFile(benchFile(), out);
     }
 
     void benchCheck(PlayLayer* layer, PlayerObject* p1) {
@@ -4261,8 +4350,8 @@ namespace {
             std::abs(r.dt - buf.tickLength) > 1e-4f ? " | recorded at another frame rate" : "", ms);
         std::error_code ec;
         std::filesystem::create_directories(Mod::get()->getSaveDir().toStdPath().unwrapOrDefault(), ec);
-        std::ofstream(Mod::get()->getSaveDir().toStdPath().unwrapOrDefault() / "run-check-results.txt", std::ios::app)
-            << Mod::get()->getVersion().toVString() << ' ' << memoryKey << ": " << lastBench << '\n';
+        cbfWriteFile(Mod::get()->getSaveDir().toStdPath().unwrapOrDefault() / "run-check-results.txt",
+            fmt::format("{} {}: {}\n", Mod::get()->getVersion().toVString(), memoryKey, lastBench), true);
     }
 
     // v2.51 stats popup text
@@ -5361,18 +5450,18 @@ namespace online {
         }
         std::error_code ec;
         std::filesystem::create_directories(autoplayFile().parent_path(), ec);
-        std::ofstream out(autoplayFile(), std::ios::trunc);
-        out << "cbf-autoplay 1 " << autoplay.levelHash << ' ' << st(240) << '\n';
-        out << autoplay.knownUntil << ' ' << (autoplay.knowsWholeLevel ? 1 : 0) << '\n';
+        std::string out = fmt::format("cbf-autoplay 1 {} {}\n", autoplay.levelHash, st(240));
+        out += fmt::format("{} {}\n", autoplay.knownUntil, autoplay.knowsWholeLevel ? 1 : 0);
         for (auto const& [t, down] : autoplay.known) {
-            out << "f " << t << ' ' << (down ? 1 : 0) << '\n';
+            out += fmt::format("f {} {}\n", t, down ? 1 : 0);
         }
         for (auto const& pt : autoplay.knownTrail) {
-            out << "p " << pt.x << ' ' << pt.y << '\n';
+            out += fmt::format("p {} {}\n", pt.x, pt.y);
         }
         for (auto const& d : buf.autoDangers) {
-            out << "d " << d.origin.x << ' ' << d.origin.y << ' ' << d.size.width << ' ' << d.size.height << '\n';
+            out += fmt::format("d {} {} {} {}\n", d.origin.x, d.origin.y, d.size.width, d.size.height);
         }
+        cbfWriteFile(autoplayFile(), out);
     }
 
     void drawTrail() {
@@ -5519,8 +5608,8 @@ namespace online {
 
     std::optional<Macro> parseMacro(std::vector<uint8_t> const& data, std::string const& fileName, std::string& why);
     std::optional<Macro> readMacro(std::filesystem::path const& path, std::string& why) {
-        std::ifstream f(path, std::ios::binary);
-        std::vector<uint8_t> data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        auto raw = cbfReadFile(path);
+        std::vector<uint8_t> data(raw.begin(), raw.end());
         return parseMacro(data, path.filename().string(), why);
     }
 
@@ -6702,11 +6791,12 @@ namespace online {
         if (autoplay.saveKey.empty()) {
             return;
         }
-        std::ifstream in(autoplayFile());
+        auto autoplayText = cbfReadFile(autoplayFile());
+        CbfTok in(autoplayText);
         std::string magic;
         int version = 0, rate = 0;
         size_t hash = 0;
-        if (!(in >> magic >> version >> hash >> rate) || magic != "cbf-autoplay" || version != 1) {
+        if (!in.next(magic, version, hash, rate) || magic != "cbf-autoplay" || version != 1) {
             return;
         }
         if (hash != autoplay.levelHash || rate != st(240)) {
@@ -6714,27 +6804,27 @@ namespace online {
             return;
         }
         int until = 0, whole = 0;
-        if (!(in >> until >> whole)) {
+        if (!in.next(until, whole)) {
             return;
         }
         std::string kind;
-        while (in >> kind) {
+        while (in.next(kind)) {
             if (kind == "f") {
                 int t = 0, down = 0;
-                if (in >> t >> down) {
+                if (in.next(t, down)) {
                     autoplay.known.push_back({ t, down != 0 });
                 }
             }
             else if (kind == "d") {
                 float x = 0.f, y = 0.f, w = 0.f, h = 0.f;
                 // test 60: test 59's big marks (what killed you, grown) are left out when loaded
-                if ((in >> x >> y >> w >> h) && w <= 30.f && h <= 30.f) {
+                if (in.next(x, y, w, h) && w <= 30.f && h <= 30.f) {
                     buf.autoDangers.push_back(CCRect(x, y, w, h));
                 }
             }
             else if (kind == "p") {
                 float x = 0.f, y = 0.f;
-                if (in >> x >> y) {
+                if (in.next(x, y)) {
                     autoplay.knownTrail.push_back({ x, y });
                 }
             }
