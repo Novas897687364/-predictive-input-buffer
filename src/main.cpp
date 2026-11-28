@@ -2747,6 +2747,21 @@ namespace {
 
     enum class SimEnd { Ok, StopSearch };
 
+    // 2.2091 port: PlayerObject::stopParticles has no iOS address yet, so on iOS the ghost's
+    // particle systems are stopped one by one (same effect for the hidden player)
+    static void ghostStopParticles(PlayerObject* p) {
+    #ifdef GEODE_IS_IOS
+        for (auto* ps : { p->m_playerGroundParticles, p->m_trailingParticles, p->m_shipClickParticles,
+                          p->m_vehicleGroundParticles, p->m_ufoClickParticles, p->m_robotBurstParticles,
+                          p->m_dashParticles, p->m_swingBurstParticles1, p->m_swingBurstParticles2,
+                          p->m_landParticles0, p->m_landParticles1 }) {
+            if (ps) ps->stopSystem();
+        }
+    #else
+        p->stopParticles();
+    #endif
+    }
+
     // Returns ticks survived after the input (horizon = fully safe).
     // releaseAfter: ticks after the input at which the ghost does the opposite (-1 = never).
     // stopAt: stop as soon as this many ticks were survived (the caller already knows
@@ -3033,9 +3048,9 @@ namespace {
         // v2.78.3: a ghost that used an orb or dashed started its particles (orb burst, dash
         // fire) right where the orb is, before you got there
         if (buf.firstOrbTick >= 0) {
-            buf.ghost1->stopParticles();
+            ghostStopParticles(buf.ghost1);
             if (buf.ghost2) {
-                buf.ghost2->stopParticles();
+                ghostStopParticles(buf.ghost2);
             }
         }
         buf.lastRunSwitched = buf.ghostSwitched;
